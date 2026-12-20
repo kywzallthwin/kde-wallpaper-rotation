@@ -1,0 +1,347 @@
+#!/usr/bin/python3
+"""Rotate one wallpaper across the Plasma desktop, lock screen and login screen."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import time
+from datetime import date, datetime, time as dtime, timedelta
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG_DIR = HOME / ".config" / "wallpaper-rotation"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+DEFAULT_SOURCE = HOME / "Pictures" / "Wallpapers" / "rotation"
+DEFAULT_SHARED = Path("/var/lib/wallpaper-rotation")
+SUPPORTED_EXT = {".jpg", ".jpeg", ".png", ".webp"}
+PLASMA_APPLY = "/usr/bin/plasma-apply-wallpaperimage"
+FILL_MODE = "preserveAspectCrop"
+
+
+def fail(message: str) -> None:
+    print(f"wallpaper-rotation: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def list_images(source: Path) -> list[str]:
+    if not source.is_dir():
+        fail(f"wallpaper folder does not exist: {source}")
+    names = [
+        p.name
+        for p in source.iterdir()
+        if p.is_file()
+        and not p.name.startswith(".")
+        and p.suffix.lower() in SUPPORTED_EXT
+    ]
+    names.sort(key=lambda name: (name.casefold(), name))
+    return names
+
+
+def shuffled(items: list[str]) -> list[str]:
+    result = list(items)
+    random.SystemRandom().shuffle(result)
+    return result
+
+
+def save_config(cfg: dict) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_FILE.with_name(f".{CONFIG_FILE.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, CONFIG_FILE)
+
+
+def ensure_config(rebuild: bool = False) -> dict:
+    existed = CONFIG_FILE.exists()
+    if existed:
+        try:
+            cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            fail(f"cannot read {CONFIG_FILE}: {exc}")
+        if not isinstance(cfg, dict):
+            fail(f"{CONFIG_FILE} does not contain a JSON object")
+        before = dict(cfg)
+    else:
+        cfg = {}
+        before = {}
+
+    cfg.setdefault("source_dir", str(DEFAULT_SOURCE))
+    cfg.setdefault("shared_dir", str(DEFAULT_SHARED))
+    cfg.setdefault("interval_days", 3)
+    cfg.setdefault("anchor", date.today().isoformat())
+    cfg.setdefault("playlist", [])
+
+    try:
+        cfg["interval_days"] = int(cfg["interval_days"])
+    except (TypeError, ValueError):
+        fail("interval_days must be an integer")
+    if cfg["interval_days"] < 1:
+        fail("interval_days must be at least 1")
+
+    source = Path(cfg["source_dir"]).expanduser()
+    files = list_images(source)
+    raw_playlist = cfg.get("playlist") if isinstance(cfg.get("playlist"), list) else []
+
+    if rebuild:
+        if not files:
+            fail(f"no supported images found in {source}")
+        cfg["playlist"] = shuffled(files)
+        cfg["anchor"] = date.today().isoformat()
+        save_config(cfg)
+        return cfg
+
+    try:
+        date.fromisoformat(cfg["anchor"])
+    except (TypeError, ValueError):
+        fail("anchor must be a date in YYYY-MM-DD format")
+
+    seen: set[str] = set()
+    valid: list[str] = []
+    for name in raw_playlist:
+        if isinstance(name, str) and name in files and name not in seen:
+            valid.append(name)
+            seen.add(name)
+    if not valid:
+        if not files:
+            fail(f"no supported images found in {source}")
+        valid = shuffled(files)
+    cfg["playlist"] = valid
+
+    if not existed or cfg != before:
+        save_config(cfg)
+    return cfg
+
+
+def slot_info(cfg: dict) -> dict:
+    now = datetime.now()
+    interval = cfg["interval_days"]
+    anchor_dt = datetime.combine(date.fromisoformat(cfg["anchor"]), dtime.min)
+    slot = 0 if now < anchor_dt else int((now - anchor_dt).total_seconds() // (interval * 86400))
+
+    forced = os.environ.get("WALLPAPER_ROTATION_SLOT", "").strip()
+    is_forced = False
+    if forced:
+        try:
+            slot = int(forced)
+        except ValueError:
+            fail("WALLPAPER_ROTATION_SLOT must be a non-negative integer")
+        if slot < 0:
+            fail("WALLPAPER_ROTATION_SLOT must be a non-negative integer")
+        is_forced = True
+
+    playlist = cfg["playlist"]
+    idx = slot % len(playlist)
+    source = Path(cfg["source_dir"]).expanduser()
+    return {
+        "now": now,
+        "slot": slot,
+        "forced": is_forced,
+        "playlist_index": idx,
+        "playlist_count": len(playlist),
+        "image_name": playlist[idx],
+        "image_path": source / playlist[idx],
+        "next_start": anchor_dt + timedelta(days=(slot + 1) * interval),
+    }
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def ensure_shared_layout(shared: Path) -> None:
+    if not shared.is_dir():
+        fail(f"shared folder {shared} is missing; run the one-time sudo setup first")
+    if not os.access(shared, os.W_OK | os.X_OK):
+        fail(f"shared folder {shared} is not writable by this user")
+    active = shared / "active"
+    active.mkdir(exist_ok=True)
+    os.chmod(active, 0o755)
+
+
+def prepare_locked(cfg: dict) -> tuple[dict, Path]:
+    shared = Path(cfg["shared_dir"]).expanduser()
+    ensure_shared_layout(shared)
+    with open(shared / ".lock", "a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            info = slot_info(cfg)
+            src = info["image_path"]
+            active_dir = shared / "active"
+            dest = active_dir / f"slot-{info['slot']}-{sha256_file(src)[:12]}{src.suffix.lower()}"
+            if not dest.exists():
+                tmp = active_dir / f".{dest.name}.tmp.{os.getpid()}"
+                shutil.copyfile(src, tmp)
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, dest)
+            link = shared / "current"
+            tmp_link = shared / f".current.tmp.{os.getpid()}"
+            try:
+                tmp_link.unlink()
+            except FileNotFoundError:
+                pass
+            os.symlink(f"active/{dest.name}", tmp_link)
+            os.replace(tmp_link, link)
+            others = [
+                p
+                for p in active_dir.iterdir()
+                if p.is_file() and p.name != dest.name and not p.name.startswith(".")
+            ]
+            others.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            for old in others[1:]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+            return info, dest
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def apply_desktop(active_path: Path) -> str:
+    if not Path(PLASMA_APPLY).is_file():
+        fail(f"{PLASMA_APPLY} not found")
+    last_error = ""
+    for _ in range(15):
+        proc = subprocess.run(
+            [PLASMA_APPLY, "-f", FILL_MODE, str(active_path)],
+            text=True,
+            capture_output=True,
+        )
+        output = (proc.stdout + proc.stderr).strip()
+        if proc.returncode == 0:
+            return output
+        last_error = output or f"exit code {proc.returncode}"
+        time.sleep(2)
+    fail(f"could not apply wallpaper to the Plasma desktop: {last_error}")
+
+
+def format_duration(delta: timedelta) -> str:
+    seconds = max(0, int(delta.total_seconds()))
+    days, seconds = divmod(seconds, 86400)
+    hours, seconds = divmod(seconds, 3600)
+    minutes = seconds // 60
+    if days:
+        return f"{days}d {hours}h"
+    if hours:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m"
+
+
+def unit_state(args: list[str]) -> str:
+    try:
+        proc = subprocess.run(args, text=True, capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    lines = proc.stdout.strip().splitlines()
+    return lines[0] if lines else "unknown"
+
+
+def cmd_status(cfg: dict) -> int:
+    source = Path(cfg["source_dir"]).expanduser()
+    files = list_images(source)
+    info = slot_info(cfg)
+    shared = Path(cfg["shared_dir"]).expanduser()
+    link = shared / "current"
+    src = info["image_path"]
+    expected = shared / "active" / f"slot-{info['slot']}-{sha256_file(src)[:12]}{src.suffix.lower()}"
+    expected_target = f"active/{expected.name}"
+    try:
+        target = os.readlink(link)
+    except OSError:
+        target = None
+    ready = target == expected_target and link.exists()
+
+    print("Wallpaper rotation")
+    print(f"  source folder : {source} ({len(files)} images found)")
+    print(f"  playlist      : {info['playlist_count']} images")
+    if set(files) != set(cfg["playlist"]):
+        print("  notice        : folder contents differ from playlist; run 'wallpaper-rotation reshuffle'")
+    print(f"  schedule      : every {cfg['interval_days']} day(s) at 00:00, anchor {cfg['anchor']}")
+    print(
+        f"  current image : {info['image_name']}  "
+        f"[slot {info['slot']}, playlist {info['playlist_index'] + 1}/{info['playlist_count']}]"
+    )
+    print(f"  source path   : {src}")
+    if info["forced"]:
+        print("  test override : WALLPAPER_ROTATION_SLOT is set; this is not the scheduled image")
+    else:
+        print(
+            f"  next change   : {info['next_start']:%A %Y-%m-%d %H:%M} "
+            f"(in {format_duration(info['next_start'] - info['now'])})"
+        )
+    if ready:
+        print(f"  shared link   : {link} -> {target}  [ready]")
+        print(f"  active target : {link.resolve()}")
+    else:
+        print(f"  shared link   : {link} -> {target or '(missing)'}  [NOT READY; expected {expected_target}]")
+    user_active = unit_state(["systemctl", "--user", "is-active", "wallpaper-rotation.timer"])
+    user_enabled = unit_state(["systemctl", "--user", "is-enabled", "wallpaper-rotation.timer"])
+    system_active = unit_state(["systemctl", "is-active", "wallpaper-rotation-prepare.timer"])
+    system_enabled = unit_state(["systemctl", "is-enabled", "wallpaper-rotation-prepare.timer"])
+    print(f"  user timer    : {user_active} / {user_enabled}")
+    print(f"  system timer  : {system_active} / {system_enabled}")
+    return 0
+
+
+def cmd_prepare(cfg: dict) -> int:
+    info, dest = prepare_locked(cfg)
+    shared = Path(cfg["shared_dir"]).expanduser()
+    print(f"Prepared {info['image_name']} -> {dest} (slot {info['slot']})")
+    print(f"Current link: {shared / 'current'} -> active/{dest.name}")
+    return 0
+
+
+def cmd_apply(cfg: dict) -> int:
+    info, dest = prepare_locked(cfg)
+    output = apply_desktop(dest)
+    shared = Path(cfg["shared_dir"]).expanduser()
+    print(
+        f"Applied {info['image_name']} "
+        f"(slot {info['slot']}, playlist {info['playlist_index'] + 1}/{info['playlist_count']})"
+    )
+    print(f"Shared link: {shared / 'current'} -> active/{dest.name}")
+    if info["forced"]:
+        print("Forced test slot active; run 'wallpaper-rotation apply' again to restore today's scheduled image.")
+    else:
+        print(f"Next scheduled change: {info['next_start']:%A %Y-%m-%d %H:%M}")
+    if output:
+        print(output)
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2 or argv[1] not in {"status", "prepare", "apply", "reshuffle"}:
+        print("Usage: wallpaper-rotation {status|prepare|apply|reshuffle}", file=sys.stderr)
+        return 2
+    command = argv[1]
+    if command == "reshuffle":
+        cfg = ensure_config(rebuild=True)
+        print(
+            f"Rebuilt shuffled playlist ({len(cfg['playlist'])} images) "
+            f"and restarted the schedule from {cfg['anchor']}."
+        )
+        return cmd_apply(cfg)
+    cfg = ensure_config()
+    if command == "status":
+        return cmd_status(cfg)
+    if command == "prepare":
+        return cmd_prepare(cfg)
+    return cmd_apply(cfg)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv))
+    except (OSError, shutil.Error) as exc:
+        fail(str(exc))

@@ -1,0 +1,7 @@
+[Unit]
+Description=Apply rotating wallpaper to Plasma desktop
+After=plasma-plasmashell.service graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 "@HOME@/.local/bin/wallpaper-rotation" apply

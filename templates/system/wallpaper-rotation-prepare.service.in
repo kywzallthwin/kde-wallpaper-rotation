@@ -1,0 +1,15 @@
+[Unit]
+Description=Prepare rotating wallpaper for Plasma login screen
+After=local-fs.target
+Before=plasmalogin.service
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@GROUP@
+Environment="HOME=@HOME@"
+UMask=0022
+ExecStart=/usr/bin/python3 "@HOME@/.local/bin/wallpaper-rotation" prepare
+
+[Install]
+WantedBy=multi-user.target

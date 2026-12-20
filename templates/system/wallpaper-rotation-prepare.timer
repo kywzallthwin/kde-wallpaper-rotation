@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily check for rotating Plasma login wallpaper
+
+[Timer]
+OnCalendar=*-*-* 00:00:00
+Persistent=true
+AccuracySec=1min
+Unit=wallpaper-rotation-prepare.service
+
+[Install]
+WantedBy=timers.target

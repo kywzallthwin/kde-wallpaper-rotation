@@ -1,0 +1,12 @@
+[Unit]
+Description=Rotate Plasma desktop wallpaper at login and midnight
+
+[Timer]
+OnCalendar=*-*-* 00:00:00
+OnStartupSec=45s
+Persistent=true
+AccuracySec=1min
+Unit=wallpaper-rotation.service
+
+[Install]
+WantedBy=timers.target

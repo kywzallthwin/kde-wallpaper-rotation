@@ -1,0 +1,10 @@
+{
+  "source_dir": "/home/your-user/Pictures/Wallpapers/rotation",
+  "shared_dir": "/var/lib/wallpaper-rotation",
+  "interval_days": 3,
+  "anchor": "2026-01-01",
+  "playlist": [
+    "example-1.jpg",
+    "example-2.png"
+  ]
+}

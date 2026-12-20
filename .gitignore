@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+*.bak
+config.json
+wallpapers/
+.DS_Store
