@@ -215,3 +215,7 @@ For a one-shot service, `inactive (dead)` with `status=0/SUCCESS` is normal. The
 ```
 
 It disables and removes the user and system units, removes `/var/lib/wallpaper-rotation`, the helper, and its config, and restores `kscreenlockerrc` and `/etc/plasmalogin.conf` from `~/.local/state/kde-wallpaper-rotation/backup/`. Your wallpapers and backups are kept. The desktop remains on the last image until you choose another one in System Settings → Wallpaper.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
