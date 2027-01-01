@@ -4,6 +4,15 @@ Keep the KDE Plasma desktop, lock screen, and Plasma Login Manager (`plasmalogin
 
 > **Scope:** KDE Plasma 6.8+ with **Plasma Login Manager** (`plasmalogin.service`). Tested on Fedora 45 (Plasma 6.8.4, systemd 262, Python 3.15). Not a GNOME or SDDM solution.
 
+## Compatibility
+
+- **Tested:** Fedora 45, KDE Plasma 6.8.4 on Wayland, systemd 262, Python 3.15.
+- **Expected to work:** systemd-based distributions with KDE Plasma 6.8+ using **Plasma Login Manager** (`plasmalogin.service`) and the required KDE CLI tools (`plasma-apply-wallpaperimage`, `kwriteconfig6`). This includes newer Fedora KDE releases; other distributions work only if configured with Plasma Login Manager.
+- **Desktop environments:** KDE Plasma only. Not GNOME, XFCE, Cinnamon, MATE, LXQt, or other desktop environments.
+- **Not supported as-is:** Plasma versions below 6.8, SDDM-based setups (regardless of distribution) unless configured to use Plasma Login Manager, non-systemd distributions, NixOS/Guix or nonstandard `/usr/bin` paths, and non-Linux systems.
+
+Only Fedora 45 KDE Plasma 6.8.4 Wayland has been tested; other setups are expected to work only where the requirements above are met.
+
 ## Features
 
 - Desktop, lock screen, and login screen share one active image.
